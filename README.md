@@ -1,6 +1,6 @@
 # Network Port Scanner
 
-A lightweight, high-speed Python-based asynchronous TCP/UDP port scanner engineered for rapid network diagnostics and reconnaissance. Designed as a streamlined alternative to heavyweights like Nmap, this tool delivers fast port state verification, smart banner grabbing, and structured data exports.
+This is a lightweight, high-speed Python-based asynchronous TCP/UDP port scanner designed for rapid network diagnostics and reconnaissance. Mimicking heavyweights like Nmap, this tool delivers fast port state verification, smart banner grabbing, and structured data exports.
 
 ## Features
 - **Concurrent TCP & UDP Scanning**: Leverages Python's `asyncio` for blazing fast scans.
@@ -14,7 +14,7 @@ A lightweight, high-speed Python-based asynchronous TCP/UDP port scanner enginee
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/yourusername/network-port-scanner.git
+   git clone https://github.com/atharvachauhan25/network-port-scanner.git
    cd network-port-scanner
    ```
 

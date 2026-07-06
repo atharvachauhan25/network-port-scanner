@@ -11,7 +11,7 @@ from rich.panel import Panel
 from rich.layout import Layout
 from typing import List, Tuple
 
-# Pre-defined top 100 ports
+# Top 100 ports according to Internet Assigned Numbers Authority (IANA)
 TOP_100_PORTS = [
     7, 9, 13, 21, 22, 23, 25, 26, 37, 53, 79, 80, 81, 88, 106, 110, 111, 113, 119, 135, 139, 143,
     144, 179, 199, 389, 427, 443, 444, 445, 465, 513, 514, 515, 543, 544, 548, 554, 587, 631, 646,
@@ -21,7 +21,7 @@ TOP_100_PORTS = [
     9999, 10000, 32768, 49152, 49153, 49154, 49155, 49156, 49157
 ]
 
-# Common port to service mapping
+# Common port and their service mappings
 PORT_SERVICES = {
     21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP", 110: "POP3",
     111: "RPCBind", 135: "MSRPC", 139: "netbios-ssn", 143: "IMAP", 443: "HTTPS", 445: "microsoft-ds",
@@ -30,7 +30,7 @@ PORT_SERVICES = {
 }
 
 async def grab_banner(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, port: int) -> str:
-    """Attempts to grab a banner from a connected service intelligently."""
+    """Attempts to grab a banner from a connected service."""
     banner = ""
     try:
         # Wait-only protocols (Server speaks first)
