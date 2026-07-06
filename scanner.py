@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import socket
+import ssl
 from rich.console import Console
 from rich.table import Table
 from rich.live import Live
@@ -17,18 +18,27 @@ TOP_100_PORTS = [
 ]
 
 PORT_SERVICES = {
-    21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP", 110: "POP3",
+    21: "FTP", 1900: "UPnP", 8443: "HTTPS-Alt", 8080: "HTTP-Proxy", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP", 110: "POP3",
     111: "RPCBind", 135: "MSRPC", 139: "netbios-ssn", 143: "IMAP", 443: "HTTPS", 445: "microsoft-ds",
     465: "SMTPS", 587: "SMTP (Submission)", 993: "IMAPS", 995: "POP3S", 1433: "MSSQL", 3306: "MySQL",
     3389: "RDP", 5432: "PostgreSQL", 5900: "VNC", 8080: "HTTP-Proxy"
 }
 
-async def grab_banner(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> str:
+async def grab_banner(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, port: int) -> str:
     banner = ""
     try:
-        writer.write(b"HEAD / HTTP/1.0\r\n\r\n")
-        await writer.drain()
-        data = await asyncio.wait_for(reader.read(1024), timeout=1.0)
+        if port in [21, 22, 25, 110, 143, 3306]:
+            pass
+        elif port in [80, 443, 1900, 8080, 8443]:
+            writer.write(b"HEAD / HTTP/1.0\r\n\r\n")
+            await writer.drain()
+        elif port == 53:
+            writer.write(b'\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07version\x04bind\x00\x00\x10\x00\x03')
+            await writer.drain()
+        else:
+            writer.write(b"\r\n\r\n")
+            await writer.drain()
+        data = await asyncio.wait_for(reader.read(1024), timeout=1.5)
         if data:
             banner = data.decode("utf-8", errors="replace").strip().split("\n")[0][:50]
     except Exception:
@@ -40,10 +50,16 @@ async def scan_port(ip: str, port: int, timeout: float = 1.0) -> Tuple[int, bool
     is_open = False
     banner = ""
     try:
-        coro = asyncio.open_connection(ip, port)
+        if port in [443, 465, 993, 995, 8443]:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            coro = asyncio.open_connection(ip, port, ssl=ctx)
+        else:
+            coro = asyncio.open_connection(ip, port)
         reader, writer = await asyncio.wait_for(coro, timeout=timeout)
         is_open = True
-        banner = await grab_banner(reader, writer)
+        banner = await grab_banner(reader, writer, port)
         writer.close()
         await writer.wait_closed()
     except Exception:
