@@ -90,23 +90,63 @@ async def scan_tcp_port(ip: str, port: int, timeout: float = 1.0) -> Tuple[int, 
         
     return (port, state, service, banner)
 
-async def worker(queue: asyncio.Queue, results: List[Tuple[int, str, str, str]], ip: str, timeout: float):
+async def scan_udp_port(ip: str, port: int, timeout: float = 1.0) -> Tuple[int, str, str, str]:
+    """Scans a single UDP port. Note: Works best on Windows for unprivileged scanning."""
+    service = PORT_SERVICES.get(port, "Unknown")
+    state = "OPEN|FILTERED"
+    banner = ""
+    
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    
+    try:
+        # Send a generic payload
+        payload = b'\x00' * 32
+        if port == 53:
+            payload = b'\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07version\x04bind\x00\x00\x10\x00\x03'
+        elif port == 161: # SNMP
+            payload = b'\x30\x26\x02\x01\x01\x04\x06\x70\x75\x62\x6c\x69\x63\xa0\x19\x02\x04\x13\x3d\xd3\x80\x02\x01\x00\x02\x01\x00\x30\x0b\x30\x09\x06\x05\x2b\x06\x01\x02\x01\x05\x00'
+            
+        await loop.sock_sendto(sock, payload, (ip, port))
+        
+        # Try to read response
+        data, _ = await asyncio.wait_for(loop.sock_recvfrom(sock, 1024), timeout=timeout)
+        state = "OPEN"
+        banner = "UDP Response Received"
+    except asyncio.TimeoutError:
+        # Timeout means we didn't get an ICMP Unreachable, so it might be open or dropped by firewall
+        pass
+    except ConnectionResetError:
+        # On Windows, this means we received an ICMP Port Unreachable
+        state = "CLOSED"
+    except OSError:
+        pass
+    finally:
+        sock.close()
+        
+    return (port, state, service, banner)
+
+async def worker(queue: asyncio.Queue, results: List[Tuple[int, str, str, str]], ip: str, timeout: float, udp: bool):
     """Worker task to process ports from the queue."""
     while True:
         port = await queue.get()
         if port is None:
             break
         
-        result = await scan_tcp_port(ip, port, timeout)
+        if udp:
+            result = await scan_udp_port(ip, port, timeout)
+        else:
+            result = await scan_tcp_port(ip, port, timeout)
             
         if result[1] in ["OPEN", "OPEN|FILTERED"]: # Add open or open|filtered ports
             results.append(result)
         queue.task_done()
 
-def generate_table(target: str, results: List[Tuple[int, str, str, str]], status: str) -> Table:
+def generate_table(target: str, results: List[Tuple[int, str, str, str]], status: str, udp: bool) -> Table:
     """Generates a rich table with the current scan results."""
-    proto = "TCP"
-    table = Table(title=f"[bold blue]Network TCP Port Scan: {target}[/bold blue]", show_header=True, header_style="bold magenta")
+    proto = "UDP" if udp else "TCP"
+    table = Table(title=f"[bold blue]Network {proto} Port Scan: {target}[/bold blue]", show_header=True, header_style="bold magenta")
     table.add_column("Port", style="dim", width=8, justify="right")
     table.add_column("State", width=15, justify="center")
     table.add_column("Service", width=15)
@@ -132,7 +172,7 @@ def generate_table(target: str, results: List[Tuple[int, str, str, str]], status
             
     return table
 
-async def scan(ip: str, ports: List[int], concurrency: int = 100, timeout: float = 1.0 = False) -> List[Tuple[int, str, str, str]]:
+async def scan(ip: str, ports: List[int], concurrency: int = 100, timeout: float = 1.0, udp: bool = False) -> List[Tuple[int, str, str, str]]:
     """Main scanning logic with live rich UI updates."""
     console = Console()
     results: List[Tuple[int, str, str, str]] = []
@@ -147,11 +187,11 @@ async def scan(ip: str, ports: List[int], concurrency: int = 100, timeout: float
         
     status = "Scanning..."
     
-    with Live(Panel(generate_table(ip, results, status)), console=console, refresh_per_second=4) as live:
+    with Live(Panel(generate_table(ip, results, status, udp)), console=console, refresh_per_second=4) as live:
         # Wait for all tasks in queue to be processed, updating UI while waiting
         while not queue.empty():
             await asyncio.sleep(0.25)
-            live.update(Panel(generate_table(ip, results, status)))
+            live.update(Panel(generate_table(ip, results, status, udp)))
             
         await queue.join()
         
@@ -161,7 +201,7 @@ async def scan(ip: str, ports: List[int], concurrency: int = 100, timeout: float
         await asyncio.gather(*workers)
         
         status = "Completed"
-        live.update(Panel(generate_table(ip, results, status)))
+        live.update(Panel(generate_table(ip, results, status, udp)))
         
     console.print(f"[bold green]\nScan complete! Found {len(results)} active ports.[/bold green]")
     return sorted(results, key=lambda x: x[0])
@@ -204,7 +244,8 @@ def main():
     parser.add_argument("-p", "--ports", help="Ports to scan (e.g., '80', '1-100', '-'). Defaults to top 100.", default="")
     parser.add_argument("-t", "--timeout", help="Timeout for connections in seconds", type=float, default=1.0)
     parser.add_argument("-c", "--concurrency", help="Number of concurrent connections", type=int, default=100)
-        parser.add_argument("-oJ", "--output-json", help="Export results to JSON file", dest="out_json")
+    parser.add_argument("-u", "--udp", help="Perform UDP scanning instead of TCP", action="store_true")
+    parser.add_argument("-oJ", "--output-json", help="Export results to JSON file", dest="out_json")
     parser.add_argument("-oC", "--output-csv", help="Export results to CSV file", dest="out_csv")
     
     args = parser.parse_args()
@@ -219,7 +260,7 @@ def main():
     ports_to_scan = parse_ports(args.ports)
     
     try:
-        results = asyncio.run(scan(ip, ports_to_scan, args.concurrency, args.timeout))
+        results = asyncio.run(scan(ip, ports_to_scan, args.concurrency, args.timeout, args.udp))
         
         if args.out_json:
             export_json(args.out_json, results)
