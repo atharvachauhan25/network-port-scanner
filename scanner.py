@@ -1,13 +1,17 @@
 import argparse
 import asyncio
 import socket
+import json
+import csv
 import ssl
 from rich.console import Console
 from rich.table import Table
 from rich.live import Live
 from rich.panel import Panel
+from rich.layout import Layout
 from typing import List, Tuple
 
+# Pre-defined top 100 ports
 TOP_100_PORTS = [
     7, 9, 13, 21, 22, 23, 25, 26, 37, 53, 79, 80, 81, 88, 106, 110, 111, 113, 119, 135, 139, 143,
     144, 179, 199, 389, 427, 443, 444, 445, 465, 513, 514, 515, 543, 544, 548, 554, 587, 631, 646,
@@ -17,116 +21,213 @@ TOP_100_PORTS = [
     9999, 10000, 32768, 49152, 49153, 49154, 49155, 49156, 49157
 ]
 
+# Common port to service mapping
 PORT_SERVICES = {
-    21: "FTP", 1900: "UPnP", 8443: "HTTPS-Alt", 8080: "HTTP-Proxy", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP", 110: "POP3",
+    21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP", 110: "POP3",
     111: "RPCBind", 135: "MSRPC", 139: "netbios-ssn", 143: "IMAP", 443: "HTTPS", 445: "microsoft-ds",
-    465: "SMTPS", 587: "SMTP (Submission)", 993: "IMAPS", 995: "POP3S", 1433: "MSSQL", 3306: "MySQL",
-    3389: "RDP", 5432: "PostgreSQL", 5900: "VNC", 8080: "HTTP-Proxy"
+    465: "SMTPS", 587: "SMTP (Submission)", 993: "IMAPS", 995: "POP3S", 1433: "MSSQL", 1900: "UPnP",
+    3306: "MySQL", 3389: "RDP", 5432: "PostgreSQL", 5900: "VNC", 8080: "HTTP-Proxy", 8443: "HTTPS-Alt"
 }
 
 async def grab_banner(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, port: int) -> str:
+    """Attempts to grab a banner from a connected service intelligently."""
     banner = ""
     try:
+        # Wait-only protocols (Server speaks first)
         if port in [21, 22, 25, 110, 143, 3306]:
             pass
+        # HTTP/Web and UPnP protocols
         elif port in [80, 443, 1900, 8080, 8443]:
             writer.write(b"HEAD / HTTP/1.0\r\n\r\n")
             await writer.drain()
+        # DNS
         elif port == 53:
-            writer.write(b'\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07version\x04bind\x00\x00\x10\x00\x03')
+            # Simple DNS query for version.bind. TXT CH
+            dns_query = b'\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07version\x04bind\x00\x00\x10\x00\x03'
+            writer.write(dns_query)
             await writer.drain()
         else:
+            # Generic probe for unknown ports
             writer.write(b"\r\n\r\n")
             await writer.drain()
+            
+        # Try to read data with a short timeout
         data = await asyncio.wait_for(reader.read(1024), timeout=1.5)
         if data:
-            banner = data.decode("utf-8", errors="replace").strip().split("\n")[0][:50]
-    except Exception:
+            banner = data.decode("utf-8", errors="replace").strip()
+            # Clean up the banner (take just the first line for display)
+            banner = banner.split("\n")[0][:50]
+    except (asyncio.TimeoutError, ConnectionResetError, UnicodeDecodeError, Exception):
         pass
     return banner
 
-async def scan_port(ip: str, port: int, timeout: float = 1.0) -> Tuple[int, bool, str, str]:
+async def scan_tcp_port(ip: str, port: int, timeout: float = 1.0) -> Tuple[int, str, str, str]:
+    """Scans a single TCP port and returns (port, state, service, banner)."""
     service = PORT_SERVICES.get(port, "Unknown")
-    is_open = False
+    state = "CLOSED"
     banner = ""
+    
     try:
         if port in [443, 465, 993, 995, 8443]:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            coro = asyncio.open_connection(ip, port, ssl=ctx)
+            ssl_context = ssl.create_default_context()
+            ssl_context.check_hostname = False
+            ssl_context.verify_mode = ssl.CERT_NONE
+            coro = asyncio.open_connection(ip, port, ssl=ssl_context)
         else:
             coro = asyncio.open_connection(ip, port)
+            
         reader, writer = await asyncio.wait_for(coro, timeout=timeout)
-        is_open = True
+        state = "OPEN"
+        
         banner = await grab_banner(reader, writer, port)
+        
         writer.close()
         await writer.wait_closed()
-    except Exception:
+    except asyncio.TimeoutError:
+        state = "FILTERED"
+    except (ConnectionRefusedError, OSError, ssl.SSLError):
         pass
-    return (port, is_open, service, banner)
+        
+    return (port, state, service, banner)
 
-async def worker(queue: asyncio.Queue, results: List, ip: str, timeout: float):
+async def worker(queue: asyncio.Queue, results: List[Tuple[int, str, str, str]], ip: str, timeout: float):
+    """Worker task to process ports from the queue."""
     while True:
         port = await queue.get()
-        if port is None: break
-        result = await scan_port(ip, port, timeout)
-        if result[1]: results.append(result)
+        if port is None:
+            break
+        
+        result = await scan_tcp_port(ip, port, timeout)
+            
+        if result[1] in ["OPEN", "OPEN|FILTERED"]: # Add open or open|filtered ports
+            results.append(result)
         queue.task_done()
 
-def generate_table(target: str, results: List, status: str) -> Table:
-    table = Table(title=f"[bold blue]Network Port Scan: {target}[/bold blue]", show_header=True, header_style="bold magenta")
-    table.add_column("Port", justify="right")
-    table.add_column("State", justify="center")
-    table.add_column("Service")
+def generate_table(target: str, results: List[Tuple[int, str, str, str]], status: str) -> Table:
+    """Generates a rich table with the current scan results."""
+    proto = "TCP"
+    table = Table(title=f"[bold blue]Network TCP Port Scan: {target}[/bold blue]", show_header=True, header_style="bold magenta")
+    table.add_column("Port", style="dim", width=8, justify="right")
+    table.add_column("State", width=15, justify="center")
+    table.add_column("Service", width=15)
     table.add_column("Banner / Version Info", style="italic")
-    for port, is_open, service, banner in sorted(results, key=lambda x: x[0]):
-        table.add_row(str(port), "[bold green]OPEN[/bold green]", service, banner)
+    
+    # Sort results by port
+    sorted_results = sorted(results, key=lambda x: x[0])
+    
+    for port, state, service, banner in sorted_results:
+        if state == "OPEN":
+            state_str = "[bold green]OPEN[/bold green]"
+        elif state == "OPEN|FILTERED":
+            state_str = "[bold yellow]OPEN|FILTERED[/bold yellow]"
+        else:
+            state_str = f"[dim]{state}[/dim]"
+        table.add_row(str(port), state_str, service, banner)
+        
     if not results:
-        table.add_row("---", "---", status if status=="Scanning..." else "No open ports found", "---")
+        if status == "Scanning...":
+            table.add_row("---", "---", "Scanning...", "Waiting for responses...")
+        else:
+            table.add_row("---", "---", "No open ports found", "---")
+            
     return table
 
-async def scan(ip: str, ports: List[int], concurrency: int, timeout: float):
+async def scan(ip: str, ports: List[int], concurrency: int = 100, timeout: float = 1.0 = False) -> List[Tuple[int, str, str, str]]:
+    """Main scanning logic with live rich UI updates."""
     console = Console()
-    results = []
-    queue = asyncio.Queue()
-    for p in ports: queue.put_nowait(p)
-    workers = [asyncio.create_task(worker(queue, results, ip, timeout)) for _ in range(min(concurrency, len(ports)))]
+    results: List[Tuple[int, str, str, str]] = []
+    
+    queue: asyncio.Queue = asyncio.Queue()
+    for port in ports:
+        queue.put_nowait(port)
+        
+    workers = []
+    for _ in range(min(concurrency, len(ports))):
+        workers.append(asyncio.create_task(worker(queue, results, ip, timeout, udp)))
+        
     status = "Scanning..."
+    
     with Live(Panel(generate_table(ip, results, status)), console=console, refresh_per_second=4) as live:
+        # Wait for all tasks in queue to be processed, updating UI while waiting
         while not queue.empty():
             await asyncio.sleep(0.25)
             live.update(Panel(generate_table(ip, results, status)))
+            
         await queue.join()
-        for _ in workers: queue.put_nowait(None)
+        
+        # Stop workers
+        for _ in workers:
+            queue.put_nowait(None)
         await asyncio.gather(*workers)
+        
         status = "Completed"
         live.update(Panel(generate_table(ip, results, status)))
-    console.print(f"[bold green]\nScan complete! Found {len(results)} open ports.[/bold green]")
+        
+    console.print(f"[bold green]\nScan complete! Found {len(results)} active ports.[/bold green]")
+    return sorted(results, key=lambda x: x[0])
 
 def parse_ports(port_args: str) -> List[int]:
-    if not port_args: return TOP_100_PORTS
+    """Parses port string (e.g. '80', '1-100', '80,443', '-p-') into a list of ints."""
+    if not port_args:
+        return TOP_100_PORTS
+        
+    if port_args == "-":
+        return list(range(1, 65536))
+        
     ports = set()
     for part in port_args.split(","):
+        part = part.strip()
         if "-" in part:
-            s, e = part.split("-")
-            ports.update(range(int(s), int(e) + 1))
+            start, end = part.split("-")
+            ports.update(range(int(start), int(end) + 1))
         else:
             ports.add(int(part))
     return sorted(list(ports))
 
+def export_json(filename: str, results: List[Tuple[int, str, str, str]]):
+    data = [{"port": p, "state": st, "service": sv, "banner": b} for p, st, sv, b in results]
+    with open(filename, 'w') as f:
+        json.dump(data, f, indent=4)
+    print(f"[+] Exported results to {filename}")
+
+def export_csv(filename: str, results: List[Tuple[int, str, str, str]]):
+    with open(filename, 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(["Port", "State", "Service", "Banner"])
+        for row in results:
+            writer.writerow(row)
+    print(f"[+] Exported results to {filename}")
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("target")
-    parser.add_argument("-p", "--ports", default="")
-    parser.add_argument("-t", "--timeout", type=float, default=1.0)
-    parser.add_argument("-c", "--concurrency", type=int, default=100)
+    parser = argparse.ArgumentParser(description="Lightweight Network Port Scanner")
+    parser.add_argument("target", help="Target IP address or hostname to scan")
+    parser.add_argument("-p", "--ports", help="Ports to scan (e.g., '80', '1-100', '-'). Defaults to top 100.", default="")
+    parser.add_argument("-t", "--timeout", help="Timeout for connections in seconds", type=float, default=1.0)
+    parser.add_argument("-c", "--concurrency", help="Number of concurrent connections", type=int, default=100)
+        parser.add_argument("-oJ", "--output-json", help="Export results to JSON file", dest="out_json")
+    parser.add_argument("-oC", "--output-csv", help="Export results to CSV file", dest="out_csv")
+    
     args = parser.parse_args()
+    
+    # Resolve hostname
     try:
         ip = socket.gethostbyname(args.target)
-        asyncio.run(scan(ip, parse_ports(args.ports), args.concurrency, args.timeout))
+    except socket.gaierror:
+        print(f"[ERROR] Could not resolve hostname: {args.target}")
+        return
+        
+    ports_to_scan = parse_ports(args.ports)
+    
+    try:
+        results = asyncio.run(scan(ip, ports_to_scan, args.concurrency, args.timeout))
+        
+        if args.out_json:
+            export_json(args.out_json, results)
+        if args.out_csv:
+            export_csv(args.out_csv, results)
+            
     except KeyboardInterrupt:
-        pass
+        print("\nScan interrupted by user.")
 
 if __name__ == "__main__":
     main()
